@@ -423,6 +423,12 @@ local function install(environment, getJob, pair)
         slots[mode]={ticket=ticket,state="requested"}
         return ticket
     end
+     
+    facade.Release=function(mode,ticket)
+        local slot=slots[mode]
+        if not slot or slot.state~="requested" or slot.ticket~=ticket then return false end
+        slots[mode]=nil return true
+    end
     facade.Register=function(identity,ticket,start)
         if not inJob() then return nil,"rejoin-required" end
         local mode=type(identity)=="table" and identity.mode or nil
@@ -629,7 +635,7 @@ local function create(options)
                 return true
             end
             diagnostic("protected-entry")
-            local prepared,prepareResult=pcall(options.prepare,target,key,subject,register,owns,admitStart)
+            local prepared,prepareResult,prepareWhy=pcall(options.prepare,target,key,subject,register,owns,admitStart)
             if not slot.started then
                 diagnostic("protected-entry","provider-not-started")
                 if slots[mode]==slot then slots[mode]=nil end
@@ -638,6 +644,15 @@ local function create(options)
                 return result(false,"provider-not-started")
             end
             if not owns() then return result(false,"cancelled") end
+             
+             
+            if prepared and prepareResult==false and prepareWhy=="provider-ended" and slot.pending then
+                diagnostic("protected-entry","provider-ended")
+                if coordinator and ticket then coordinator.Release(mode,ticket) end
+                if slots[mode]==slot then slots[mode]=nil end
+                phase=running and running.phase=="ready" and "running" or "key-entry"
+                return result(false,"provider-start-failed")
+            end
             if not prepared or prepareResult==false or slot.pending then
                 diagnostic("protected-entry","provider-start-uncertain")
                 slot.pending=true phase="blocked" return result(false,"provider-start-uncertain")
@@ -1002,7 +1017,8 @@ local function create(options)
                 if revision~=attempt or phase~="starting" then return end
                 local ok,started,reason=pcall(entry.Submit,key,selected)
                 if revision~=attempt then return end
-                if ok and not started and not retry and reason~=nil and TRANSIENT[reason]==true and serverHiccup() then
+                 
+                if ok and not started and not retry and reason~=nil and (TRANSIENT[reason]==true and serverHiccup() or reason=="provider-start-failed") then
                     local read,state=pcall(entry.Snapshot)
                     if not (read and state.phase=="running") and later(function() freshAttempt() submit(true) end) then return end
                 end
@@ -1019,6 +1035,7 @@ local function create(options)
                 end
                 sync()
                 if not started and phase=="starting" then phase="key-entry" message="validation-unavailable" end
+                if reason=="provider-start-failed" and phase=="key-entry" then message="start-failed" end
                 if reason=="rejoin-to-validate" or reason=="save-failed-rejoin-required" then sync() end
                 publish()
             end
@@ -1743,7 +1760,8 @@ local TEXT={
     ["whitelist-required"]="This perm key is linked to another account or device. If you reinstalled Roblox or changed executor, use Reset HWID in our Discord.",
     ["rejoin-saved"]="New key saved. Rejoin Roblox to validate and use it.",
     ["rejoin-save-failed"]="The new key could not be saved. Rejoin Roblox and enter it again.",
-    ["cleanup-unverified"]="Cokeboys could not finish cleanup. Rejoin Roblox to continue.",
+    ["cleanup-unverified"]="Cokeboys could not confirm the script started. Rejoin Roblox to try again.",
+    ["start-failed"]="LuaProt could not start the script. Please try again in a minute.",
     ["startup-uncertain"]="Cokeboys is still starting. Wait, or rejoin before trying again.",
     ["state-unavailable"]="Cokeboys could not confirm its current state. Rejoin Roblox to continue.",
     ["clear-failed"]="Could not clear the saved key. Your current session is unchanged.",
@@ -1767,7 +1785,7 @@ local function create(options)
     local function connect(signal,fn) connections[#connections+1]=signal:Connect(fn) end
      
     local PROBLEM={["validation-unavailable"]=true,["access-not-confirmed"]=true,["account-banned"]=true,["key-invalid"]=true,["key-expired"]=true,
-        ["wrong-device"]=true,["whitelist-required"]=true,["invalid-input"]=true,["rejoin-save-failed"]=true,["cleanup-unverified"]=true,
+        ["wrong-device"]=true,["whitelist-required"]=true,["invalid-input"]=true,["rejoin-save-failed"]=true,["cleanup-unverified"]=true,["start-failed"]=true,
         ["state-unavailable"]=true,["clear-failed"]=true,["config-unavailable"]=true,["running-unsaved"]=true}
     local function statusColor(message)
         local C=options.Color3
@@ -1821,6 +1839,9 @@ local function create(options)
         end
         if lastState then
             p.status.Text=lastState.message=="enter-key" and "" or messageText(lastState.message)
+             
+            local code=lastState.lastStartupReason
+            if PROBLEM[lastState.message] and type(code)=="string" then p.status.Text=p.status.Text.."  ("..code..")" end
             p.status.TextColor3=statusColor(lastState.message)
         end
         if selector then selector.Refresh() end
@@ -2154,6 +2175,7 @@ local function equal(a,b)
     for _,field in ipairs(identityFields) do if a[field]~=b[field] then return false end end
     return true
 end
+local ENDED_GRACE=10
 local function keyValid(key) return type(key)=="string" and #key>=24 and #key<=128 and key:match("^[a-f0-9]+$")~=nil end
 local function create(options)
     options=table.freeze(table.clone(options))
@@ -2197,6 +2219,7 @@ local function create(options)
             if wroteKey and not started and rawget(options.environment,"lp_key")==key then options.environment.lp_key=previousKey end
             busy=false
         end
+        local why=nil
         local ok,registered=pcall(function()
             local fetched,source=options.bounded(options.readLoader,
                 "https://luaprot.net/api/v3/loaders/get/"..compiled.scriptId,options.downloadSeconds,current)
@@ -2240,20 +2263,26 @@ local function create(options)
             end)
             local began=options.clock()
             if not finite(began) then return false end
+            local endedAt=nil
             while current() do
-                if failed then return false end
+                 
+                 
+                if failed then if not accepted then why="provider-ended" end return false end
                 if accepted then return true end
-                if ended then return false end
                 local now=options.clock()
-                if not finite(now) or now<began or now-began>=options.entrySeconds then return false end
+                if not finite(now) or now<began then return false end
+                if ended and not endedAt then endedAt=now end
+                if endedAt and now-endedAt>=ENDED_GRACE then why="provider-ended" return false end
+                if now-began>=options.entrySeconds then why=endedAt and "provider-ended" or "provider-timeout" return false end
                 options.wait(0.05)
             end
             return false
         end)
-        if started and (not ok or registered~=true) then uncertain=true end
+         
+        if started and (not ok or registered~=true) and why~="provider-ended" then uncertain=true end
         release()
          
-        return ok and registered==true
+        return ok and registered==true,why
     end
 end
 return create
@@ -2315,6 +2344,7 @@ local function same(a,b)
     if type(a)~="table" or type(b)~="table" then return false end
     for _,field in ipairs(fields) do if a[field]~=b[field] then return false end end return true
 end
+local ENDED_GRACE=10
 local function finite(x) return type(x)=="number" and x==x and x>=0 and x<math.huge end
 local function create(options)
     options=table.freeze(table.clone(options))
@@ -2345,6 +2375,7 @@ local function create(options)
         busy=true local started=false local handoff,releaseNotice
          
         local wroteKey,previousKey,providerKey=false,nil,nil
+        local why=nil
         local ok,value=pcall(function()
             local delivery=options.resolver.Resolve(compiled,key,subject,current)
             if not current() or type(delivery)~="table" or delivery.decision~="resolved" or delivery.scriptId~=compiled.scriptId
@@ -2373,23 +2404,28 @@ local function create(options)
             end)
             local start=options.clock()
             if not finite(start) then return false end
+            local endedAt=nil
             while current() do
-                if failed then return false end
+                 
+                 
+                if failed then if not handoff.Registered() then why="provider-ended" end return false end
                 if handoff.Registered() then return true end
-                if ended then return false end
                 local now=options.clock()
-                if not finite(now) or now<start or now-start>=options.entrySeconds then return false end
+                if not finite(now) or now<start then return false end
+                if ended and not endedAt then endedAt=now end
+                if endedAt and now-endedAt>=ENDED_GRACE then why="provider-ended" return false end
+                if now-start>=options.entrySeconds then why=endedAt and "provider-ended" or "provider-timeout" return false end
                 options.wait(0.05)
             end
             return false
         end)
-        if started and (not ok or value~=true) then uncertain=true end
+        if started and (not ok or value~=true) and why~="provider-ended" then uncertain=true end
         if handoff then handoff.Dispose() end
         if releaseNotice then releaseNotice() end
         if wroteKey and not started and rawget(options.environment,"lp_key")==providerKey then options.environment.lp_key=previousKey end
         busy=false
          
-        return ok and value==true
+        return ok and value==true,why
     end
 end
 return create
@@ -2968,10 +3004,10 @@ local function create(options)
             assert(current() and preparing==nil,"Outer preparation already owned")
             local record={target=target,isCurrent=isCurrent} preparing=record
             local loader=target.family=="native" and native or compatible
-            local ok,result=pcall(loader,target,key,subject,register,isCurrent,admitStart)
+            local ok,result,why=pcall(loader,target,key,subject,register,isCurrent,admitStart)
             if preparing==record then preparing=nil end
             if not ok then error("Protected startup could not be confirmed",0) end
-            return result
+            return result,why
         end})
     local function ensureScreen()
         if not screen then
