@@ -654,8 +654,10 @@ local function create(options)
                 return result(false,"provider-start-failed")
             end
             if not prepared or prepareResult==false or slot.pending then
-                diagnostic("protected-entry","provider-start-uncertain")
-                slot.pending=true phase="blocked" return result(false,"provider-start-uncertain")
+                 
+                local code=prepared and prepareWhy=="provider-timeout" and "provider-start-timeout" or "provider-start-uncertain"
+                diagnostic("protected-entry",code)
+                slot.pending=true phase="blocked" return result(false,code)
             end
         end
         local slot=slots[mode]
@@ -1749,7 +1751,7 @@ local TEXT={
     ["enter-key"]="Enter your access key to continue",["choose-mode"]="Choose your experience",
     ["invalid-input"]="Enter a valid Cokeboys or LuaProt key.",["starting"]="Starting Cokeboys...",
     ["validating"]="Validating key...",
-    ["starting-slow"]="Cokeboys is still starting. Wait, or rejoin before trying again.",
+    ["starting-slow"]="Still loading the script. On some devices this takes a few minutes, please wait.",
     ["login-busy"]="Lots of people are loading. Trying again…",
     ["validation-unavailable"]="Access could not be verified. Please try again.",
     ["access-not-confirmed"]="Access could not be confirmed.",
@@ -2175,7 +2177,10 @@ local function equal(a,b)
     for _,field in ipairs(identityFields) do if a[field]~=b[field] then return false end end
     return true
 end
-local ENDED_GRACE=10
+local ENDED_GRACE=60  
+ 
+ 
+local LOADING_CAP=300
 local function keyValid(key) return type(key)=="string" and #key>=24 and #key<=128 and key:match("^[a-f0-9]+$")~=nil end
 local function create(options)
     options=table.freeze(table.clone(options))
@@ -2183,7 +2188,7 @@ local function create(options)
         and type(options.readLoader)=="function" and type(options.compile)=="function" and type(options.getEnvironment)=="function"
         and type(options.bounded)=="function" and type(options.clock)=="function" and type(options.spawn)=="function"
         and type(options.wait)=="function","Missing native loader dependencies")
-    assert(type(options.downloadSeconds)=="number" and options.downloadSeconds>0 and options.downloadSeconds<=15
+    assert(type(options.downloadSeconds)=="number" and options.downloadSeconds>0 and options.downloadSeconds<=30
         and type(options.entrySeconds)=="number" and options.entrySeconds>0 and options.entrySeconds<=75,"Invalid native loader bounds")
     local targets={}
     for _,mode in ipairs({"full","lite"}) do
@@ -2273,7 +2278,7 @@ local function create(options)
                 if not finite(now) or now<began then return false end
                 if ended and not endedAt then endedAt=now end
                 if endedAt and now-endedAt>=ENDED_GRACE then why="provider-ended" return false end
-                if now-began>=options.entrySeconds then why=endedAt and "provider-ended" or "provider-timeout" return false end
+                if now-began>=LOADING_CAP then why=endedAt and "provider-ended" or "provider-timeout" return false end
                 options.wait(0.05)
             end
             return false
@@ -2344,7 +2349,10 @@ local function same(a,b)
     if type(a)~="table" or type(b)~="table" then return false end
     for _,field in ipairs(fields) do if a[field]~=b[field] then return false end end return true
 end
-local ENDED_GRACE=10
+local ENDED_GRACE=60  
+ 
+ 
+local LOADING_CAP=300
 local function finite(x) return type(x)=="number" and x==x and x>=0 and x<math.huge end
 local function create(options)
     options=table.freeze(table.clone(options))
@@ -2352,7 +2360,7 @@ local function create(options)
         assert(type(options[field])=="function","Incomplete compatible loader")
     end
     assert(type(options.environment)=="table" and type(options.resolver)=="table" and type(options.resolver.Resolve)=="function"
-        and type(options.downloadSeconds)=="number" and options.downloadSeconds>0 and options.downloadSeconds<=15
+        and type(options.downloadSeconds)=="number" and options.downloadSeconds>0 and options.downloadSeconds<=30
         and type(options.entrySeconds)=="number" and options.entrySeconds>0 and options.entrySeconds<=75,"Invalid compatible loader bounds")
     local targets={}
     for _,mode in ipairs({"full","lite"}) do
@@ -2414,7 +2422,7 @@ local function create(options)
                 if not finite(now) or now<start then return false end
                 if ended and not endedAt then endedAt=now end
                 if endedAt and now-endedAt>=ENDED_GRACE then why="provider-ended" return false end
-                if now-start>=options.entrySeconds then why=endedAt and "provider-ended" or "provider-timeout" return false end
+                if now-start>=LOADING_CAP then why=endedAt and "provider-ended" or "provider-timeout" return false end
                 options.wait(0.05)
             end
             return false
@@ -3866,7 +3874,7 @@ local function create(options)
     local manager={Closed=false,Gui=nil,Visible=environment.CokeboysGuiHidden~=true,State="checking"}
     local body,bar
     local messages={checking="Wait like a good boy… checking your access.",connecting="Connecting securely… almost there.",
-        waiting="Lots of people are loading. Hang tight…",busy="Lots of people are loading. Trying again…",success="Access confirmed. Starting Cokeboys…",
+        waiting="Still loading the script. Hang tight…",busy="Lots of people are loading. Trying again…",success="Access confirmed. Starting Cokeboys…",
         failed="Couldn’t finish loading. Please execute again."}
     local function render()
         if not body or not bar then return end
@@ -4302,4 +4310,4 @@ end
 return create
 
 end)()
-return __CB_LAUNCHER({platform=__CB_PLATFORM(),releaseId="rework-20261128",manifest={native={full={product="pvp",family="native",mode="full",pairId="rework-20261128-native",hubId="44430903162474155849",scriptId="75578264501558817328",targetId="native-full-75578264501558817328",wrapperProtocol="cb-pvp-factory-v1",sourceId="full-805144774445a113273c2efc"},lite={product="pvp",family="native",mode="lite",pairId="rework-20261128-native",hubId="44430903162474155849",scriptId="62234134315817151716",targetId="native-lite-62234134315817151716",wrapperProtocol="cb-pvp-factory-v1",sourceId="lite-8da2ba8b08f3e6948e7d6a65"}},compatible={full={product="pvp",family="compatible",mode="full",pairId="rework-20261128-compatible",hubId="44430903162474155849",scriptId="75578264501558817328",targetId="compatible-full-75578264501558817328",wrapperProtocol="cb-pvp-factory-v1",sourceId="full-805144774445a113273c2efc"},lite={product="pvp",family="compatible",mode="lite",pairId="rework-20261128-compatible",hubId="44430903162474155849",scriptId="62234134315817151716",targetId="compatible-lite-62234134315817151716",wrapperProtocol="cb-pvp-factory-v1",sourceId="lite-8da2ba8b08f3e6948e7d6a65"}}},compatibleUrl="https://cokeboys-luaprot-pilot.cokeboysclient.workers.dev/luaprot/pvp/start",requestSeconds=12,budgetSeconds=75,downloadSeconds=15,entrySeconds=75,slowNoticeSeconds=110,autoResume=true})
+return __CB_LAUNCHER({platform=__CB_PLATFORM(),releaseId="rework-20261128",manifest={native={full={product="pvp",family="native",mode="full",pairId="rework-20261128-native",hubId="44430903162474155849",scriptId="75578264501558817328",targetId="native-full-75578264501558817328",wrapperProtocol="cb-pvp-factory-v1",sourceId="full-805144774445a113273c2efc"},lite={product="pvp",family="native",mode="lite",pairId="rework-20261128-native",hubId="44430903162474155849",scriptId="62234134315817151716",targetId="native-lite-62234134315817151716",wrapperProtocol="cb-pvp-factory-v1",sourceId="lite-8da2ba8b08f3e6948e7d6a65"}},compatible={full={product="pvp",family="compatible",mode="full",pairId="rework-20261128-compatible",hubId="44430903162474155849",scriptId="75578264501558817328",targetId="compatible-full-75578264501558817328",wrapperProtocol="cb-pvp-factory-v1",sourceId="full-805144774445a113273c2efc"},lite={product="pvp",family="compatible",mode="lite",pairId="rework-20261128-compatible",hubId="44430903162474155849",scriptId="62234134315817151716",targetId="compatible-lite-62234134315817151716",wrapperProtocol="cb-pvp-factory-v1",sourceId="lite-8da2ba8b08f3e6948e7d6a65"}}},compatibleUrl="https://cokeboys-luaprot-pilot.cokeboysclient.workers.dev/luaprot/pvp/start",requestSeconds=12,budgetSeconds=75,downloadSeconds=30,entrySeconds=75,slowNoticeSeconds=45,autoResume=true})
