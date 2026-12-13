@@ -486,7 +486,7 @@ local function create(options)
     assert(type(options)=="table","Missing integration options")
     options=table.freeze(table.clone(options))
     assert(type(options)=="table" and type(options.environment)=="table" and type(options.getJob)=="function"
-        and type(options.readSubject)=="function" and type(options.prechecks)=="table"
+        and type(options.readSubject)=="function"
         and type(options.prepare)=="function" and type(options.save)=="function" and type(options.clear)=="function","Missing integration dependencies")
     local job=tostring(options.getJob())
     local startupStage,startupCode,startupDecision=nil,nil,nil
@@ -550,7 +550,7 @@ local function create(options)
     end
     local function cancelLocal()
         local clean=true
-        for _,precheck in pairs(options.prechecks) do local ok=pcall(precheck.CancelPending) clean=ok and clean end
+        if type(options.cancelRequests)=="function" then clean=pcall(options.cancelRequests) end
         for _,slot in pairs(slots) do if slot.factory then local ok=pcall(slot.factory.CancelPending) clean=ok and clean end end
         if not clean then error("Owned request cleanup unverified",0) end
     end
@@ -585,19 +585,8 @@ local function create(options)
         end
         report("checking")
         if not owns() then return result(false,"cancelled") end
+         
         local target=manifest[family][mode]
-        if family=="native" then
-            diagnostic("sdk-precheck")
-            local precheck=options.prechecks[mode]
-            if not precheck then phase="key-entry" return result(false,"precheck-unavailable") end
-            local checked,value=pcall(precheck.Check,key,owns)
-            if not owns() then return result(false,"cancelled") end
-            if not checked or type(value)~="table" or value.decision~="prechecked" or value.scriptId~=target.scriptId then
-                diagnostic("sdk-precheck",checked and type(value)=="table" and value.code or "precheck-exception")
-                phase=running and running.phase=="ready" and "running" or "key-entry"
-                return result(false,"validation-unavailable")
-            end
-        end
         if not slots[mode] then
             local ticket
             local slot={pending=true,started=false} slots[mode]=slot
@@ -654,10 +643,8 @@ local function create(options)
                 return result(false,"provider-start-failed")
             end
             if not prepared or prepareResult==false or slot.pending then
-                 
-                local code=prepared and prepareWhy=="provider-timeout" and "provider-start-timeout" or "provider-start-uncertain"
-                diagnostic("protected-entry",code)
-                slot.pending=true phase="blocked" return result(false,code)
+                diagnostic("protected-entry","provider-start-uncertain")
+                slot.pending=true phase="blocked" return result(false,"provider-start-uncertain")
             end
         end
         local slot=slots[mode]
@@ -828,6 +815,9 @@ end)()
 local __CB_STORAGE=(function()
  
 local FILE="cokeboys_tester_experimental_key.txt"
+ 
+ 
+local START_FILE="cokeboys_start_pending.txt"
 local function normalize(value)
     if type(value)~="string" then return nil end
     value=value:match("^%s*(.-)%s*$")
@@ -854,6 +844,16 @@ local function create(io)
             local key=normalize(value)
             if not key or not accepted(io.write,FILE,key) then return false end
             cached=key loaded=true return true
+        end,
+        MarkStart=function() return accepted(io.write,START_FILE,"1") end,
+        ClearStart=function()
+            if accepted(io.remove,START_FILE) then return true end
+            return accepted(io.write,START_FILE,"")
+        end,
+        StartPending=function()
+            if type(io.read)~="function" then return false end
+            local ok,value=pcall(io.read,START_FILE)
+            return ok and value=="1"
         end,
         Clear=function()
             local cleared=false
@@ -970,6 +970,14 @@ local function create(options)
             local ok,value=pcall(storage.Read)
             candidate=ok and normalize(value) or nil
             pcall(options.setInput,candidate or "")
+             
+             
+            local pendingOk,pending=pcall(function() return type(storage.StartPending)=="function" and storage.StartPending()==true end)
+            if pendingOk and pending then
+                pcall(function() storage.ClearStart() end)
+                if candidate then message="last-start-unfinished" end
+                return publish()
+            end
             if candidate and options.autoResume==true then return facade.Enter(candidate,true) end
             return publish()
         end,
@@ -1017,7 +1025,10 @@ local function create(options)
             if not publish() then return false,"view-unavailable" end
             local function submit(retry)
                 if revision~=attempt or phase~="starting" then return end
+                pcall(function() if type(storage.MarkStart)=="function" then storage.MarkStart() end end)
                 local ok,started,reason=pcall(entry.Submit,key,selected)
+                 
+                pcall(function() if type(storage.ClearStart)=="function" then storage.ClearStart() end end)
                 if revision~=attempt then return end
                  
                 if ok and not started and not retry and reason~=nil and (TRANSIENT[reason]==true and serverHiccup() or reason=="provider-start-failed") then
@@ -1037,6 +1048,7 @@ local function create(options)
                 end
                 sync()
                 if not started and phase=="starting" then phase="key-entry" message="validation-unavailable" end
+                if reason=="provider-not-started" and phase=="key-entry" then message="start-unavailable" end
                 if reason=="provider-start-failed" and phase=="key-entry" then message="start-failed" end
                 if reason=="rejoin-to-validate" or reason=="save-failed-rejoin-required" then sync() end
                 publish()
@@ -1764,6 +1776,8 @@ local TEXT={
     ["rejoin-save-failed"]="The new key could not be saved. Rejoin Roblox and enter it again.",
     ["cleanup-unverified"]="Cokeboys could not confirm the script started. Rejoin Roblox to try again.",
     ["start-failed"]="LuaProt could not start the script. Please try again in a minute.",
+    ["start-unavailable"]="The script could not be started. Please try again.",
+    ["last-start-unfinished"]="Your last start didn't finish. Press Validate to try again, or get a new key if yours expired.",
     ["startup-uncertain"]="Cokeboys is still starting. Wait, or rejoin before trying again.",
     ["state-unavailable"]="Cokeboys could not confirm its current state. Rejoin Roblox to continue.",
     ["clear-failed"]="Could not clear the saved key. Your current session is unchanged.",
@@ -1787,7 +1801,7 @@ local function create(options)
     local function connect(signal,fn) connections[#connections+1]=signal:Connect(fn) end
      
     local PROBLEM={["validation-unavailable"]=true,["access-not-confirmed"]=true,["account-banned"]=true,["key-invalid"]=true,["key-expired"]=true,
-        ["wrong-device"]=true,["whitelist-required"]=true,["invalid-input"]=true,["rejoin-save-failed"]=true,["cleanup-unverified"]=true,["start-failed"]=true,
+        ["wrong-device"]=true,["whitelist-required"]=true,["invalid-input"]=true,["rejoin-save-failed"]=true,["cleanup-unverified"]=true,["start-failed"]=true,["start-unavailable"]=true,
         ["state-unavailable"]=true,["clear-failed"]=true,["config-unavailable"]=true,["running-unsaved"]=true}
     local function statusColor(message)
         local C=options.Color3
@@ -2177,19 +2191,16 @@ local function equal(a,b)
     for _,field in ipairs(identityFields) do if a[field]~=b[field] then return false end end
     return true
 end
-local ENDED_GRACE=60  
  
  
-local LOADING_CAP=300
+local ENDED_GRACE=60
 local function keyValid(key) return type(key)=="string" and #key>=24 and #key<=128 and key:match("^[a-f0-9]+$")~=nil end
 local function create(options)
     options=table.freeze(table.clone(options))
     assert(type(options.environment)=="table" and type(options.getJob)=="function" and type(options.targets)=="table"
         and type(options.readLoader)=="function" and type(options.compile)=="function" and type(options.getEnvironment)=="function"
-        and type(options.bounded)=="function" and type(options.clock)=="function" and type(options.spawn)=="function"
+        and type(options.clock)=="function" and type(options.spawn)=="function"
         and type(options.wait)=="function","Missing native loader dependencies")
-    assert(type(options.downloadSeconds)=="number" and options.downloadSeconds>0 and options.downloadSeconds<=30
-        and type(options.entrySeconds)=="number" and options.entrySeconds>0 and options.entrySeconds<=75,"Invalid native loader bounds")
     local targets={}
     for _,mode in ipairs({"full","lite"}) do
         local t=options.targets[mode]
@@ -2226,9 +2237,9 @@ local function create(options)
         end
         local why=nil
         local ok,registered=pcall(function()
-            local fetched,source=options.bounded(options.readLoader,
-                "https://luaprot.net/api/v3/loaders/get/"..compiled.scriptId,options.downloadSeconds,current)
-            if not current() or not fetched or type(source)~="string" or #source<1 or #source>1048576 then return false end
+             
+            local fetched,source=pcall(options.readLoader,"https://luaprot.net/api/v3/loaders/get/"..compiled.scriptId)
+            if not current() or not fetched or type(source)~="string" or #source<1 then return false end
             local built,chunk=pcall(options.compile,source) source=nil
             if not current() or not built or type(chunk)~="function" then return false end
             local envOk,loaderEnvironment=pcall(options.getEnvironment,chunk)
@@ -2278,7 +2289,6 @@ local function create(options)
                 if not finite(now) or now<began then return false end
                 if ended and not endedAt then endedAt=now end
                 if endedAt and now-endedAt>=ENDED_GRACE then why="provider-ended" return false end
-                if now-began>=LOADING_CAP then why=endedAt and "provider-ended" or "provider-timeout" return false end
                 options.wait(0.05)
             end
             return false
@@ -2349,19 +2359,15 @@ local function same(a,b)
     if type(a)~="table" or type(b)~="table" then return false end
     for _,field in ipairs(fields) do if a[field]~=b[field] then return false end end return true
 end
-local ENDED_GRACE=60  
  
- 
-local LOADING_CAP=300
+local ENDED_GRACE=60
 local function finite(x) return type(x)=="number" and x==x and x>=0 and x<math.huge end
 local function create(options)
     options=table.freeze(table.clone(options))
-    for _,field in ipairs({"getJob","readLoader","compile","getEnvironment","bounded","clock","spawn","wait","precheck"}) do
+    for _,field in ipairs({"getJob","readLoader","compile","getEnvironment","clock","spawn","wait"}) do
         assert(type(options[field])=="function","Incomplete compatible loader")
     end
-    assert(type(options.environment)=="table" and type(options.resolver)=="table" and type(options.resolver.Resolve)=="function"
-        and type(options.downloadSeconds)=="number" and options.downloadSeconds>0 and options.downloadSeconds<=30
-        and type(options.entrySeconds)=="number" and options.entrySeconds>0 and options.entrySeconds<=75,"Invalid compatible loader bounds")
+    assert(type(options.environment)=="table" and type(options.resolver)=="table" and type(options.resolver.Resolve)=="function","Invalid compatible loader bounds")
     local targets={}
     for _,mode in ipairs({"full","lite"}) do
         local target=table.freeze(table.clone(options.targets[mode]))
@@ -2389,10 +2395,8 @@ local function create(options)
             if not current() or type(delivery)~="table" or delivery.decision~="resolved" or delivery.scriptId~=compiled.scriptId
                 or type(delivery.providerKey)~="string" or #delivery.providerKey<24 or #delivery.providerKey>128
                 or not delivery.providerKey:match("^[a-f0-9]+$") then return false end
-            local checked=options.precheck(compiled,delivery.providerKey,current)
-            if not current() or type(checked)~="table" or checked.decision~="prechecked" or checked.scriptId~=compiled.scriptId then return false end
-            local fetched,source=options.bounded(options.readLoader,"https://luaprot.net/api/v3/loaders/get/"..compiled.scriptId,options.downloadSeconds,current)
-            if not current() or not fetched or type(source)~="string" or #source<1 or #source>1048576 then return false end
+            local fetched,source=pcall(options.readLoader,"https://luaprot.net/api/v3/loaders/get/"..compiled.scriptId)
+            if not current() or not fetched or type(source)~="string" or #source<1 then return false end
             local built,chunk=pcall(options.compile,source) source=nil
             if not current() or not built or type(chunk)~="function" then return false end
             local found,environment=pcall(options.getEnvironment,chunk)
@@ -2422,7 +2426,6 @@ local function create(options)
                 if not finite(now) or now<start then return false end
                 if ended and not endedAt then endedAt=now end
                 if endedAt and now-endedAt>=ENDED_GRACE then why="provider-ended" return false end
-                if now-start>=LOADING_CAP then why=endedAt and "provider-ended" or "provider-timeout" return false end
                 options.wait(0.05)
             end
             return false
@@ -2528,28 +2531,18 @@ return create
 end)()
 local __CB_KEY_VALIDATION=(function()
  
+ 
 local function create(options)
     local denialCodes={["Banned"]="account-banned",["Invalid key"]="key-invalid",["Key has expired"]="key-expired",
         ["Key is locked to another user"]="wrong-device",["This key requires whitelist access"]="whitelist-required"}
-    assert(type(options.native)=="table" and type(options.native.Check)=="function"
-        and type(options.request)=="function" and type(options.bounded)=="function" and type(options.decode)=="function" and type(options.encode)=="function"
+    assert(type(options.request)=="function" and type(options.bounded)=="function" and type(options.decode)=="function" and type(options.encode)=="function"
         and type(options.compatibleUrl)=="string" and options.compatibleUrl:match("^https://[a-z0-9%.%-]+/validatekey$")
         and type(options.seconds)=="number" and options.seconds>0 and options.seconds<=15
         and type(options.clock)=="function" and type(options.wait)=="function" and type(options.budgetSeconds)=="number"
         and options.budgetSeconds>=options.seconds and options.budgetSeconds<=75,"Invalid key validation binding")
     return function(key,family,subject,owns)
         if not owns() then return {decision="cancelled"} end
-        if family=="native" then
-            local verdict=options.native.Check(key,owns)
-            if not owns() then return {decision="cancelled"} end
-             
-            if type(verdict)=="table" and verdict.decision=="deny" and verdict.code~="input" then
-                local shown={["key-invalid"]=true,["key-expired"]=true,["wrong-device"]=true}
-                return {decision="deny",code=shown[verdict.code] and verdict.code or nil}
-            end
-            return {decision=type(verdict)=="table" and verdict.decision=="prechecked"
-                and verdict.scriptId==options.nativeScriptId and "validated" or "unavailable"}
-        end
+        if family=="native" then return {decision="validated"} end
         if family~="compatible" then return {decision="deny"} end
         local encoded,body=pcall(options.encode,{key=key,username=subject.username,hwid=subject.hwid,game="bloxfruits"})
         if not encoded or type(body)~="string" or #body<2 or #body>4096 then return {decision="unavailable"} end
@@ -2898,7 +2891,6 @@ return table.freeze({Detect=unsupportedExecutor,Show=show})
 end)()
 local __CB_LAUNCHER=(function()
  
-local api=__CB_API
 local createEntry=__CB_ENTRY
 local storageModule=__CB_STORAGE
 local createScreen=__CB_SCREEN
@@ -2969,17 +2961,8 @@ local function create(options)
         wallClock=platform.wallClock,wait=platform.task.wait,bounded=scope.Call,url=options.compatibleUrl,
         requestSeconds=options.requestSeconds,budgetSeconds=options.budgetSeconds,
         onBusy=function(on) local s=busyScreen if s then s.ReportBusy(on) end end})
-    local sdk={native={},compatible={}}
-    for _,family in ipairs({"native","compatible"}) do for _,mode in ipairs({"full","lite"}) do
-        local target={} for _,field in ipairs({"product","family","mode","pairId","hubId","scriptId","targetId","wrapperProtocol"}) do target[field]=manifest[family][mode][field] end
-         
-        target.family="native"
-        sdk[family][mode]=api.newPrecheck({target=target,placeId=platform.placeId,clock=platform.clock,requestSeconds=options.requestSeconds,
-            budgetSeconds=options.budgetSeconds,bounded=scope.Call,request=platform.request,encode=platform.encode,decode=platform.decode})
-    end end
     local function cancelOuter()
         resolver.CancelPending()
-        for _,family in pairs(sdk) do for _,check in pairs(family) do check.CancelPending() end end
         if not scope.Cancel() then error("Outer request cleanup unverified",0) end
     end
     local entry,screen,owner,preparing,resetPending
@@ -2989,25 +2972,19 @@ local function create(options)
     end
     local native=createNativeLoader({environment=environment,getJob=platform.getJob,targets=manifest.native,
         progress=platform.providerProgress,
-        readLoader=platform.readLoader,compile=platform.compile,getEnvironment=platform.getEnvironment,bounded=scope.Call,
-        clock=platform.clock,spawn=platform.task.spawn,wait=platform.task.wait,
-        downloadSeconds=options.downloadSeconds,entrySeconds=options.entrySeconds})
+        readLoader=platform.readLoader,compile=platform.compile,getEnvironment=platform.getEnvironment,
+        clock=platform.clock,spawn=platform.task.spawn,wait=platform.task.wait})
     local compatible=createCompatibleLoader({environment=environment,getJob=platform.getJob,targets=manifest.compatible,resolver=resolver,
         progress=platform.providerProgress,
-        readLoader=platform.readLoader,compile=platform.compile,getEnvironment=platform.getEnvironment,bounded=scope.Call,
-        clock=platform.clock,spawn=platform.task.spawn,wait=platform.task.wait,
-        downloadSeconds=options.downloadSeconds,entrySeconds=options.entrySeconds,
-        precheck=function(target,key,isCurrent) return sdk.compatible[target.mode].Check(key,isCurrent) end})
-    local prechecks={}
-    for _,mode in ipairs({"full","lite"}) do prechecks[mode]={Check=sdk.native[mode].Check,CancelPending=cancelOuter} end
+        readLoader=platform.readLoader,compile=platform.compile,getEnvironment=platform.getEnvironment,
+        clock=platform.clock,spawn=platform.task.spawn,wait=platform.task.wait})
     local compatibleOrigin=options.compatibleUrl:match("^(https://[a-z0-9%.%-]+)/")
     assert(compatibleOrigin,"Invalid compatible validation origin")
-    local validateKey=createKeyValidation({native=sdk.native.full,nativeScriptId=manifest.native.full.scriptId,
-        request=platform.request,bounded=scope.Call,encode=platform.encode,decode=platform.decode,seconds=options.requestSeconds,
+    local validateKey=createKeyValidation({request=platform.request,bounded=scope.Call,encode=platform.encode,decode=platform.decode,seconds=options.requestSeconds,
         clock=platform.clock,wait=platform.task.wait,budgetSeconds=options.budgetSeconds,
         compatibleUrl=compatibleOrigin.."/validatekey"})
     entry=createEntry({environment=environment,getJob=platform.getJob,readSubject=platform.readSubject,manifest=manifest,onStarted=platform.reportAccount,
-        save=storage.Save,clear=storage.Clear,prechecks=prechecks,validateKey=validateKey,
+        save=storage.Save,clear=storage.Clear,validateKey=validateKey,cancelRequests=cancelOuter,
         prepare=function(target,key,subject,register,isCurrent,admitStart)
             assert(current() and preparing==nil,"Outer preparation already owned")
             local record={target=target,isCurrent=isCurrent} preparing=record
@@ -4147,34 +4124,17 @@ local function create()
         if type(fn)=="function" and not seen[fn] then sources[#sources+1]=fn seen[fn]=true end
     end
     add(primary) add(secondary) add(third) add(fourth)
-    local preferred
     local diagnostics=createDiagnostics({cokeboysOrigins={COKEBOYS_SERVER,COKEBOYS_KEY_PAGE,COKEBOYS_CALLER},clock=os.clock})
+     
     local function send(options)
-        local discovery=type(options.Url)=="string" and options.Method=="GET"
-            and options.Url:match("^https://[a-z0-9%-]+%.luaprot%.net/api/v1/nodes/get$")~=nil
-        local candidates,used={},{}
-        if preferred then candidates[1]=preferred used[preferred]=true end
-        for _,fn in ipairs(sources) do if not used[fn] then candidates[#candidates+1]=fn used[fn]=true end end
-        local lastError="no response"
-        for i,fn in ipairs(candidates) do
-            local ok,result=pcall(fn,options)
-            if ok and type(result)=="table" then
-                pcall(diagnostics.Record,options.Url,true,result.StatusCode or result.status_code or result.Status or result.status)
-                if discovery and tonumber(result.StatusCode or result.status_code or result.Status or result.status)==200 then
-                    local raw=result.Body or result.body
-                    if type(raw)=="string" and #raw>=2 and #raw<=65536 then
-                        local decoded,value=pcall(function() return HttpService:JSONDecode(raw) end)
-                        if decoded and type(value)=="table" and type(value.node)=="string" and #value.node>=1 and #value.node<=63
-                            and value.node:match("^[a-z0-9][a-z0-9%-]*$") and value.node:sub(-1)~="-" then preferred=fn end
-                    end
-                end
-                return result
-            end
-            lastError=ok and "no response" or tostring(result)
-             
-            if not discovery or i>=2 then pcall(diagnostics.Record,options.Url,false,lastError) return nil end
+        local fn=sources[1]
+        if not fn then pcall(diagnostics.Record,options.Url,false,"no response") return nil end
+        local ok,result=pcall(fn,options)
+        if ok and type(result)=="table" then
+            pcall(diagnostics.Record,options.Url,true,result.StatusCode or result.status_code or result.Status or result.status)
+            return result
         end
-        pcall(diagnostics.Record,options.Url,false,lastError)
+        pcall(diagnostics.Record,options.Url,false,ok and "no response" or tostring(result))
         return nil
     end
      
@@ -4310,4 +4270,4 @@ end
 return create
 
 end)()
-return __CB_LAUNCHER({platform=__CB_PLATFORM(),releaseId="rework-20261128",manifest={native={full={product="pvp",family="native",mode="full",pairId="rework-20261128-native",hubId="44430903162474155849",scriptId="75578264501558817328",targetId="native-full-75578264501558817328",wrapperProtocol="cb-pvp-factory-v1",sourceId="full-805144774445a113273c2efc"},lite={product="pvp",family="native",mode="lite",pairId="rework-20261128-native",hubId="44430903162474155849",scriptId="62234134315817151716",targetId="native-lite-62234134315817151716",wrapperProtocol="cb-pvp-factory-v1",sourceId="lite-8da2ba8b08f3e6948e7d6a65"}},compatible={full={product="pvp",family="compatible",mode="full",pairId="rework-20261128-compatible",hubId="44430903162474155849",scriptId="75578264501558817328",targetId="compatible-full-75578264501558817328",wrapperProtocol="cb-pvp-factory-v1",sourceId="full-805144774445a113273c2efc"},lite={product="pvp",family="compatible",mode="lite",pairId="rework-20261128-compatible",hubId="44430903162474155849",scriptId="62234134315817151716",targetId="compatible-lite-62234134315817151716",wrapperProtocol="cb-pvp-factory-v1",sourceId="lite-8da2ba8b08f3e6948e7d6a65"}}},compatibleUrl="https://cokeboys-luaprot-pilot.cokeboysclient.workers.dev/luaprot/pvp/start",requestSeconds=12,budgetSeconds=75,downloadSeconds=30,entrySeconds=75,slowNoticeSeconds=45,autoResume=true})
+return __CB_LAUNCHER({platform=__CB_PLATFORM(),releaseId="rework-20261128",manifest={native={full={product="pvp",family="native",mode="full",pairId="rework-20261128-native",hubId="44430903162474155849",scriptId="75578264501558817328",targetId="native-full-75578264501558817328",wrapperProtocol="cb-pvp-factory-v1",sourceId="full-805144774445a113273c2efc"},lite={product="pvp",family="native",mode="lite",pairId="rework-20261128-native",hubId="44430903162474155849",scriptId="62234134315817151716",targetId="native-lite-62234134315817151716",wrapperProtocol="cb-pvp-factory-v1",sourceId="lite-8da2ba8b08f3e6948e7d6a65"}},compatible={full={product="pvp",family="compatible",mode="full",pairId="rework-20261128-compatible",hubId="44430903162474155849",scriptId="75578264501558817328",targetId="compatible-full-75578264501558817328",wrapperProtocol="cb-pvp-factory-v1",sourceId="full-805144774445a113273c2efc"},lite={product="pvp",family="compatible",mode="lite",pairId="rework-20261128-compatible",hubId="44430903162474155849",scriptId="62234134315817151716",targetId="compatible-lite-62234134315817151716",wrapperProtocol="cb-pvp-factory-v1",sourceId="lite-8da2ba8b08f3e6948e7d6a65"}}},compatibleUrl="https://cokeboys-luaprot-pilot.cokeboysclient.workers.dev/luaprot/pvp/start",requestSeconds=12,budgetSeconds=75,slowNoticeSeconds=45,autoResume=true})
