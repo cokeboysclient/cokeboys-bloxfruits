@@ -943,6 +943,9 @@ local function create(options)
         elseif state.phase=="denied" then phase="key-entry" message="account-banned"
         elseif phase=="starting" and state.phase=="running" then
             phase="running" mode=state.currentMode
+             
+             
+            pcall(function() if type(storage.ClearStart)=="function" then storage.ClearStart() end end)
             local saved,value=pcall(storage.Save,candidate)
             persisted=saved and value==true message=persisted and "running" or "running-unsaved"
         elseif phase=="starting" and state.phase=="key-entry" then phase="key-entry" message=state.startupDecision=="deny" and state.startupCode=="policy" and "account-banned" or "validation-unavailable"
@@ -1030,8 +1033,6 @@ local function create(options)
                 if revision~=attempt or phase~="starting" then return end
                 pcall(function() if type(storage.MarkStart)=="function" then storage.MarkStart() end end)
                 local ok,started,reason=pcall(entry.Submit,key,selected)
-                 
-                pcall(function() if type(storage.ClearStart)=="function" then storage.ClearStart() end end)
                 if revision~=attempt then return end
                  
                 if ok and not started and not retry and reason~=nil and (TRANSIENT[reason]==true and serverHiccup() or reason=="provider-start-failed") then
